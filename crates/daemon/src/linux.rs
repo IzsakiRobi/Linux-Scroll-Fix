@@ -213,15 +213,16 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     let gesture_prime_units = config.gesture_prime_units;
     let mut next_frame = Instant::now();
     let mut wheel = WheelInput::new(&config);
+    let mut drag = DragScroll::new(&config);
     let mut engine = ScrollEngine::new(config);
     let mut gesture = false;
     let mut last_scroll_input = None;
     let mut forwarded = Vec::new();
     let result = (|| -> Result<()> {
         loop {
-            let deadline = if engine.active() {
+            let deadline = if engine.active() || drag.has_movement() {
                 Some(next_frame)
-            } else if gesture {
+            } else if gesture && !drag.dragging() {
                 last_scroll_input.map(|last| last + gesture_idle)
             } else {
                 None
@@ -232,7 +233,7 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                 Ok(events) => {
                     for event in events {
                         if event.event_type() != EventType::SYNCHRONIZATION {
-                            if !wheel.collect(event) {
+                            if !drag.collect(event, &mut forwarded) && !wheel.collect(event) {
                                 forwarded.push(event);
                             }
                             continue;
@@ -243,8 +244,39 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                             outputs.forward(&forwarded)?;
                             forwarded.clear();
                         }
+                        match drag.finish_report() {
+                            DragChange::None => {}
+                            DragChange::Click => {
+                                outputs.forward(&[middle_button(1)])?;
+                                outputs.forward(&[middle_button(0)])?;
+                            }
+                            DragChange::Start(direction) => {
+                                engine.stop();
+                                if gesture {
+                                    outputs.end()?;
+                                }
+                                outputs.begin_drag(direction, gesture_prime_units)?;
+                                gesture = true;
+                            }
+                            DragChange::End { travel } => {
+                                let rest = drag.take_movement();
+                                if rest != 0 {
+                                    outputs.scroll(rest, 0)?;
+                                }
+                                if travel >= MIN_LIFT_TRAVEL {
+                                    // Lifting at once lets apps continue with
+                                    // their own kinetic scrolling.
+                                    outputs.end()?;
+                                    gesture = false;
+                                } else {
+                                    // So short a touch could pass for a tap.
+                                    last_scroll_input = Some(Instant::now());
+                                }
+                            }
+                        }
                         for (axis, ticks) in wheel.finish_report() {
-                            if ticks == 0.0 {
+                            // The wheel turns easily while it is held down.
+                            if ticks == 0.0 || drag.dragging() {
                                 continue;
                             }
                             let now = Instant::now();
@@ -272,7 +304,12 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                 }
                 next_frame = following_frame(next_frame, now, frame_time);
             }
+            if drag.has_movement() && now >= next_frame {
+                outputs.scroll(drag.take_movement(), 0)?;
+                next_frame = following_frame(next_frame, now, frame_time);
+            }
             if gesture
+                && !drag.dragging()
                 && gesture_should_end(
                     engine.active(),
                     last_scroll_input.map(|last| now.duration_since(last)),
@@ -405,6 +442,139 @@ impl WheelInput {
     }
 }
 
+/// Sideways movement, in mouse counts, that turns a held button into a drag.
+/// Smaller movements still count as a click.
+const DRAG_THRESHOLD: i32 = 20;
+/// Drag distance after which lifting the virtual fingers cannot be a tap.
+const MIN_LIFT_TRAVEL: f64 = 60.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragState {
+    Idle,
+    /// The press is held back until it is clear whether this is a click.
+    Held {
+        moved: i32,
+    },
+    Dragging {
+        travel: f64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragChange {
+    None,
+    Click,
+    Start(i32),
+    End { travel: f64 },
+}
+
+/// Horizontal scrolling by moving the mouse with the middle button held. The
+/// pointer stays in place because its movement is not passed on meanwhile.
+struct DragScroll {
+    enabled: bool,
+    speed: f64,
+    state: DragState,
+    change: DragChange,
+    movement: f64,
+}
+
+impl DragScroll {
+    fn new(config: &Config) -> Self {
+        Self {
+            enabled: config.drag_scroll,
+            speed: config.drag_scroll_speed,
+            state: DragState::Idle,
+            change: DragChange::None,
+            movement: 0.0,
+        }
+    }
+
+    /// Returns true if the event was used here and must not be passed on.
+    fn collect(&mut self, event: InputEvent, forwarded: &mut Vec<InputEvent>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match event.event_type() {
+            EventType::KEY if event.code() == Key::BTN_MIDDLE.0 => self.button(event.value()),
+            EventType::KEY => {
+                // Another button makes this a chord: deliver the press first.
+                if matches!(self.state, DragState::Held { .. }) && event.value() == 1 {
+                    forwarded.push(middle_button(1));
+                    self.state = DragState::Idle;
+                }
+                false
+            }
+            EventType::RELATIVE if event.code() == Rel::REL_X.0 => self.sideways(event.value()),
+            EventType::RELATIVE if event.code() == Rel::REL_Y.0 => self.state != DragState::Idle,
+            _ => false,
+        }
+    }
+
+    fn button(&mut self, value: i32) -> bool {
+        match (value, self.state) {
+            (1, DragState::Idle) => {
+                self.state = DragState::Held { moved: 0 };
+                self.movement = 0.0;
+                true
+            }
+            // A release after a chord belongs to the press already delivered.
+            (_, DragState::Idle) => false,
+            (0, DragState::Held { .. }) => {
+                self.state = DragState::Idle;
+                self.change = DragChange::Click;
+                true
+            }
+            (0, DragState::Dragging { travel }) => {
+                self.state = DragState::Idle;
+                self.change = DragChange::End { travel };
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn sideways(&mut self, dx: i32) -> bool {
+        match &mut self.state {
+            DragState::Idle => return false,
+            DragState::Held { moved } => {
+                *moved += dx;
+                if moved.abs() >= DRAG_THRESHOLD {
+                    self.change = DragChange::Start(moved.signum());
+                    self.state = DragState::Dragging { travel: 0.0 };
+                }
+            }
+            DragState::Dragging { travel } => {
+                let distance = dx as f64 * self.speed;
+                *travel += distance.abs();
+                self.movement += distance;
+            }
+        }
+        true
+    }
+
+    fn finish_report(&mut self) -> DragChange {
+        std::mem::replace(&mut self.change, DragChange::None)
+    }
+
+    fn dragging(&self) -> bool {
+        matches!(self.state, DragState::Dragging { .. })
+    }
+
+    fn has_movement(&self) -> bool {
+        self.dragging() && self.movement.abs() >= 1.0
+    }
+
+    fn take_movement(&mut self) -> i32 {
+        let whole = self.movement.trunc();
+        self.movement -= whole;
+        whole as i32
+    }
+}
+
+fn middle_button(value: i32) -> InputEvent {
+    ev(EventType::KEY, Key::BTN_MIDDLE.0, value)
+}
+
 /// Wheel axes turned into gestures, which the virtual mouse must not offer.
 fn converted_axes(config: &Config) -> Vec<Rel> {
     let mut axes = Vec::new();
@@ -453,6 +623,8 @@ impl Outputs {
     const START: i32 = 4000;
     const GAP: i32 = 400;
     const MARGIN: i32 = 600;
+    /// Touches starting near the left or right edge may be rejected as a palm.
+    const START_MARGIN_X: i32 = 1200;
 
     fn new(source: &Device, converted: &[Rel]) -> Result<Self> {
         // Preserve all source buttons and key mappings, including remappers
@@ -561,6 +733,13 @@ impl Outputs {
         Ok(())
     }
 
+    /// Start where the drag has the most room before the fingers must return.
+    fn begin_drag(&mut self, direction: i32, prime_units: i32) -> Result<()> {
+        self.x = restart_position(direction, Self::MIN, Self::MAX, Self::START_MARGIN_X);
+        self.y = Self::START;
+        self.begin(direction, 0, prime_units)
+    }
+
     fn emit_position(&mut self, x: i32, y: i32) -> Result<()> {
         self.touch.emit(&[
             ev(EventType::ABSOLUTE, Abs::ABS_MT_SLOT.0, 0),
@@ -587,7 +766,7 @@ impl Outputs {
             // while the engine is active. End the gesture cleanly and resume
             // from the opposite edge so an arbitrarily long stream can flow.
             self.end()?;
-            self.x = restart_position(scaled_x, Self::MIN, Self::MAX, Self::MARGIN);
+            self.x = restart_position(scaled_x, Self::MIN, Self::MAX, Self::START_MARGIN_X);
             self.y = restart_position(scaled_y, Self::MIN, Self::MAX, Self::MARGIN);
             self.begin(0, 0, 0)?;
         }
@@ -648,9 +827,10 @@ fn ev(kind: EventType, code: u16, value: i32) -> InputEvent {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, Candidate, Config, Discovery, EventType, Rel, WheelInput, converted_axes, ev,
-        following_frame, gesture_prime, gesture_should_end, poll_timeout_ms, restart_position,
-        select_candidate, usb_source, virtual_input_path, wait_for_input,
+        Axis, Candidate, Config, Discovery, DragChange, DragScroll, EventType, InputEvent, Key,
+        Rel, WheelInput, converted_axes, ev, following_frame, gesture_prime, gesture_should_end,
+        middle_button, poll_timeout_ms, restart_position, select_candidate, usb_source,
+        virtual_input_path, wait_for_input,
     };
     use std::{
         io::Write,
@@ -973,5 +1153,95 @@ mod tests {
         assert_eq!(following_frame(start, late, frame), start + frame);
         let stalled = start + Duration::from_millis(100);
         assert_eq!(following_frame(start, stalled, frame), stalled + frame);
+    }
+
+    fn drag_scroll() -> DragScroll {
+        DragScroll::new(&Config {
+            drag_scroll: true,
+            ..Config::default()
+        })
+    }
+
+    fn moved(x: i32) -> InputEvent {
+        ev(EventType::RELATIVE, Rel::REL_X.0, x)
+    }
+
+    /// Feed one event as its own report; returns the change and what passes on.
+    fn step(drag: &mut DragScroll, event: InputEvent) -> (DragChange, Vec<(u16, i32)>) {
+        let mut forwarded = Vec::new();
+        if !drag.collect(event, &mut forwarded) {
+            forwarded.push(event);
+        }
+        let passed = forwarded.iter().map(|e| (e.code(), e.value())).collect();
+        (drag.finish_report(), passed)
+    }
+
+    #[test]
+    fn drag_scrolling_is_off_by_default() {
+        let mut drag = DragScroll::new(&Config::default());
+        let (change, passed) = step(&mut drag, middle_button(1));
+        assert_eq!(change, DragChange::None);
+        assert_eq!(passed, [(Key::BTN_MIDDLE.0, 1)]);
+    }
+
+    #[test]
+    fn a_middle_click_with_a_slight_tremble_stays_a_click() {
+        let mut drag = drag_scroll();
+        for event in [middle_button(1), moved(7), moved(-3)] {
+            assert_eq!(step(&mut drag, event), (DragChange::None, vec![]));
+        }
+        assert_eq!(
+            step(&mut drag, middle_button(0)),
+            (DragChange::Click, vec![])
+        );
+        // The pointer is free again.
+        assert_eq!(step(&mut drag, moved(5)).1, [(Rel::REL_X.0, 5)]);
+    }
+
+    #[test]
+    fn dragging_scrolls_sideways_and_locks_the_pointer() {
+        let mut drag = drag_scroll();
+        step(&mut drag, middle_button(1));
+        assert_eq!(step(&mut drag, moved(-25)), (DragChange::Start(-1), vec![]));
+        assert_eq!(step(&mut drag, moved(-40)), (DragChange::None, vec![]));
+        let down = ev(EventType::RELATIVE, Rel::REL_Y.0, 30);
+        assert_eq!(step(&mut drag, down), (DragChange::None, vec![]));
+        assert!(drag.has_movement());
+        assert_eq!(drag.take_movement(), -40);
+        assert!(!drag.has_movement());
+        assert_eq!(
+            step(&mut drag, middle_button(0)),
+            (DragChange::End { travel: 40.0 }, vec![])
+        );
+        assert!(!drag.dragging());
+    }
+
+    #[test]
+    fn slow_drags_keep_fractions() {
+        let mut drag = drag_scroll();
+        drag.speed = 0.25;
+        step(&mut drag, middle_button(1));
+        step(&mut drag, moved(20));
+        let mut total = 0;
+        for _ in 0..40 {
+            step(&mut drag, moved(1));
+            total += drag.take_movement();
+        }
+        assert_eq!(total, 10);
+    }
+
+    #[test]
+    fn button_chords_are_delivered_in_order() {
+        let mut drag = drag_scroll();
+        step(&mut drag, middle_button(1));
+        let left = ev(EventType::KEY, Key::BTN_LEFT.0, 1);
+        assert_eq!(
+            step(&mut drag, left).1,
+            [(Key::BTN_MIDDLE.0, 1), (Key::BTN_LEFT.0, 1)]
+        );
+        assert_eq!(
+            step(&mut drag, middle_button(0)),
+            (DragChange::None, vec![(Key::BTN_MIDDLE.0, 0)])
+        );
     }
 }

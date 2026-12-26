@@ -9,6 +9,8 @@ stop_epsilon = 2.0
 gesture_idle_ms = 1500.0
 gesture_prime_units = 48
 max_pending = 960.0
+drag_scroll = false
+drag_scroll_speed = 1.0
 device_name_patterns = []
 
 [vertical]

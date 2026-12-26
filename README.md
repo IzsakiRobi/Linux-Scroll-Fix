@@ -44,6 +44,10 @@ Settings: `/etc/linux-scroll-fix/config.toml`. After manual edits, run `sudo sys
 
 With remappers such as keyd, select an available virtual mouse output and exclude the `Linux Scroll Fix` virtual devices from the remapper's capture rules.
 
+### Middle-button drag scrolling
+
+Turn on **Middle-Button Drag Scrolling** in the app (or set `drag_scroll = true`), then hold the wheel button and move the mouse sideways to scroll horizontally. The pointer stays in place, and a plain middle click still works. Change the speed with `drag_scroll_speed`. It is off by default because it replaces middle-button dragging in apps such as Blender.
+
 ## Firefox / Thunderbird
 
 Repeated scrolling at page edges can cause seemingly endless overscroll. To disable it while keeping smooth scrolling, set **`apz.overscroll.enabled` to `false`** in Firefox's `about:config` or Thunderbird's **Settings → General → Config Editor**.

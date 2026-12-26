@@ -92,6 +92,9 @@ pub struct Config {
     pub gesture_idle_ms: f64,
     pub gesture_prime_units: i32,
     pub max_pending: f64,
+    /// Hold the middle button and move sideways to scroll horizontally.
+    pub drag_scroll: bool,
+    pub drag_scroll_speed: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_speed_level: Option<u8>,
     pub device_name_patterns: Vec<String>,
@@ -110,6 +113,8 @@ impl Default for Config {
             gesture_idle_ms: 1500.0,
             gesture_prime_units: 48,
             max_pending: 320.0,
+            drag_scroll: false,
+            drag_scroll_speed: 1.0,
             custom_speed_level: None,
             device_name_patterns: vec![],
             vertical: AxisConfig::default(),
@@ -159,6 +164,11 @@ impl Config {
         if !(0..=512).contains(&self.gesture_prime_units) {
             return Err(ConfigError::Validation(
                 "gesture_prime_units must be between 0 and 512".into(),
+            ));
+        }
+        if !(0.1..=10.0).contains(&self.drag_scroll_speed) {
+            return Err(ConfigError::Validation(
+                "drag_scroll_speed must be between 0.1 and 10".into(),
             ));
         }
         if self.custom_speed_level.is_some_and(|level| level > 8) {

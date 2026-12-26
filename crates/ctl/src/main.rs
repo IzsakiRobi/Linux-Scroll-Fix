@@ -32,10 +32,18 @@ enum ControlCommand {
     Disable,
     /// Set both scroll axes to the selected direction.
     SetDirection { direction: DirectionArg },
+    /// Turn horizontal scrolling with the held middle button on or off.
+    SetDragScroll { state: StateArg },
     /// Apply a built-in profile while preserving scroll direction.
     SetProfile { profile: ProfileArg },
     /// Apply a linked custom speed level from 0 (slow) to 8 (fast).
     SetSpeed { level: u8 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StateArg {
+    On,
+    Off,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -99,6 +107,13 @@ fn main() -> Result<()> {
             config.horizontal.direction = direction.into();
             replace_config_and_restart(path, &config)
         }
+        ControlCommand::SetDragScroll { state } => {
+            require_root()?;
+            let path = Path::new(CONFIG_PATH);
+            let mut config = Config::load(path)?;
+            config.drag_scroll = state == StateArg::On;
+            replace_config_and_restart(path, &config)
+        }
         ControlCommand::SetProfile { profile } => {
             require_root()?;
             apply_profile(profile)
@@ -129,15 +144,23 @@ fn print_status() -> Result<()> {
         "mixed"
     };
     println!("direction={direction}");
+    println!("drag_scroll={}", config.drag_scroll);
     Ok(())
+}
+
+/// Settings that belong to the user, not to a profile or a speed level.
+fn keep_user_choices(target: &mut Config, source: &Config) {
+    target.vertical.direction = source.vertical.direction;
+    target.horizontal.direction = source.horizontal.direction;
+    target.drag_scroll = source.drag_scroll;
+    target.drag_scroll_speed = source.drag_scroll_speed;
 }
 
 fn apply_profile(profile: ProfileArg) -> Result<()> {
     let path = Path::new(CONFIG_PATH);
     let current = Config::load(path)?;
     let mut replacement = Config::load(profile.path())?;
-    replacement.vertical.direction = current.vertical.direction;
-    replacement.horizontal.direction = current.horizontal.direction;
+    keep_user_choices(&mut replacement, &current);
     replace_config_and_restart(path, &replacement)
 }
 
@@ -147,8 +170,7 @@ fn detect_profile(config: &Config) -> Option<&'static str> {
     }
     ProfileArg::ALL.into_iter().find_map(|profile| {
         let mut candidate = Config::load(profile.path()).ok()?;
-        candidate.vertical.direction = config.vertical.direction;
-        candidate.horizontal.direction = config.horizontal.direction;
+        keep_user_choices(&mut candidate, config);
         (candidate == *config).then(|| profile.name())
     })
 }
@@ -221,8 +243,7 @@ fn apply_speed(level: u8) -> Result<()> {
     let precise = Config::load(ProfileArg::Precise.path())?;
     let mut replacement = custom_speed_config(&precise, level);
     replacement.custom_speed_level = Some(level);
-    replacement.vertical.direction = current.vertical.direction;
-    replacement.horizontal.direction = current.horizontal.direction;
+    keep_user_choices(&mut replacement, &current);
     replace_config_and_restart(path, &replacement)
 }
 
@@ -233,8 +254,7 @@ fn detect_speed(config: &Config) -> Option<u8> {
     let precise = Config::load(ProfileArg::Precise.path()).ok()?;
     (0..=8).find(|level| {
         let mut candidate = custom_speed_config(&precise, *level);
-        candidate.vertical.direction = config.vertical.direction;
-        candidate.horizontal.direction = config.horizontal.direction;
+        keep_user_choices(&mut candidate, config);
         candidate == *config
     })
 }
@@ -360,7 +380,7 @@ fn systemctl(arguments: &[&str]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProfileArg, custom_speed_config, temporary_path};
+    use super::{ProfileArg, custom_speed_config, keep_user_choices, temporary_path};
     use linux_scroll_fix_core::{Axis, Config, ScrollEngine};
     use std::path::Path;
 
@@ -374,6 +394,22 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("config.toml.tmp-")
         );
+    }
+
+    #[test]
+    fn profile_changes_keep_drag_scrolling_and_survive_saving() {
+        let current = Config {
+            drag_scroll: true,
+            drag_scroll_speed: 1.5,
+            ..Config::default()
+        };
+        let mut profile: Config =
+            toml::from_str(include_str!("../../../config/rapid.toml")).unwrap();
+        keep_user_choices(&mut profile, &current);
+        let saved: Config = toml::from_str(&toml::to_string_pretty(&profile).unwrap()).unwrap();
+        assert!(saved.drag_scroll);
+        assert_eq!(saved.drag_scroll_speed, 1.5);
+        assert_eq!(saved, profile);
     }
 
     #[test]

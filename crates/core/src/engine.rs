@@ -166,6 +166,13 @@ impl ScrollEngine {
         frame
     }
 
+    /// Drop all remaining movement, for example when another gesture starts.
+    pub fn stop(&mut self) {
+        self.vertical = AxisState::default();
+        self.horizontal = AxisState::default();
+        self.last_frame_ms = None;
+    }
+
     pub fn active(&self) -> bool {
         self.vertical.moving() || self.horizontal.moving()
     }
