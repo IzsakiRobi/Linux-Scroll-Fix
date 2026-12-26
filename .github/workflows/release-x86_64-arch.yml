@@ -1,0 +1,72 @@
+name: Arch package
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/release-x86_64-arch.yml
+      - packaging/arch/**
+
+permissions:
+  contents: write
+
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+
+    steps:
+      - name: Install build tools
+        run: pacman -Syu --noconfirm --needed git github-cli gtk4 libadwaita meson polkit rust vala
+
+      - uses: actions/checkout@v4
+
+      - name: Build package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          grep -qx "pkgver=${version}" packaging/arch/PKGBUILD
+          # makepkg refuses to run as root.
+          useradd -m builder
+          cp packaging/arch/* /home/builder/
+          # Build this checkout instead of downloading the tagged source.
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          git archive --prefix="Linux-Scroll-Fix-${version}/" \
+            -o "/home/builder/linux-scroll-fix-${version}.tar.gz" HEAD
+          chown -R builder: /home/builder
+          runuser -u builder -- env HOME=/home/builder PKGEXT=.pkg.tar.zst \
+            bash -c 'cd ~ && makepkg --noconfirm'
+          package="linux-scroll-fix-${version}-1-x86_64.pkg.tar.zst"
+          cp "/home/builder/${package}" .
+          pacman -Qip "${package}"
+          pacman -Qlp "${package}"
+
+      - name: Test installation
+        run: |
+          pacman -U --noconfirm linux-scroll-fix-*-x86_64.pkg.tar.zst
+          /usr/local/bin/linux-scroll-fixd --version
+          /usr/local/bin/linux-scroll-fixd --check-config
+          ! ldd /usr/local/bin/linux-scroll-fix | grep 'not found'
+
+      - name: Preserve build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-scroll-fix-x86_64-arch
+          path: linux-scroll-fix-*-x86_64.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Attach package to matching release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          gh release upload "v${version}" \
+            "linux-scroll-fix-${version}-1-x86_64.pkg.tar.zst" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber

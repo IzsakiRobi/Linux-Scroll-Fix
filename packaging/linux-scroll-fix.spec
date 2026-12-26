@@ -1,5 +1,5 @@
 Name:           linux-scroll-fix
-Version:        0.5.3
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Precise, smooth mouse-wheel scrolling for Linux
 
@@ -69,6 +69,12 @@ systemctl enable --now linux-scroll-fix.service >/dev/null 2>&1 || :
 %{_datadir}/polkit-1/actions/io.github.izsakirobi.linux-scroll-fix.policy
 
 %changelog
+* Sat Dec 26 2026 IzsakiRobi <izsakirobi@users.noreply.github.com> - 0.6.0-1
+- Scroll horizontally by dragging with the middle button held
+- Optionally open the GNOME overview with a middle click
+- Support high-resolution wheels and sleep while the mouse is idle
+- Pass wheel events of a disabled axis through unchanged
+
 * Sat Sep 26 2026 IzsakiRobi <izsakirobi@users.noreply.github.com> - 0.5.3-1
 - Refresh the application icon with a rounded mouse body
 

@@ -1,0 +1,43 @@
+# Maintainer: IzsakiRobi <izsakirobi@users.noreply.github.com>
+pkgname=linux-scroll-fix
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='Precise, smooth mouse-wheel scrolling for Linux'
+arch=('x86_64')
+url='https://github.com/IzsakiRobi/Linux-Scroll-Fix'
+license=('MIT' 'LicenseRef-MMF')
+depends=('gcc-libs' 'glib2' 'glibc' 'gtk4' 'libadwaita' 'polkit' 'systemd')
+makedepends=('cargo' 'meson' 'vala')
+backup=('etc/linux-scroll-fix/config.toml')
+options=('!debug')
+install=linux-scroll-fix.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "Linux-Scroll-Fix-$pkgver"
+  cargo build --release --locked
+  meson setup build/gui . --prefix=/usr/local --buildtype=release
+  meson compile -C build/gui
+}
+
+check() {
+  cd "Linux-Scroll-Fix-$pkgver"
+  cargo test --workspace --locked
+}
+
+package() {
+  cd "Linux-Scroll-Fix-$pkgver"
+  # The systemd unit, polkit policy and app refer to these /usr/local paths.
+  install -Dm755 target/release/linux-scroll-fixd "$pkgdir/usr/local/bin/linux-scroll-fixd"
+  install -Dm755 target/release/linux-scroll-fixctl "$pkgdir/usr/local/libexec/linux-scroll-fixctl"
+  install -Dm644 config/default.toml "$pkgdir/etc/linux-scroll-fix/config.toml"
+  local profiles="$pkgdir/usr/local/share/linux-scroll-fix/profiles"
+  install -Dm644 config/default.toml "$profiles/precise.toml"
+  install -Dm644 -t "$profiles" config/balanced.toml config/rapid.toml
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" systemd/linux-scroll-fix.service
+  install -Dm644 -t "$pkgdir/usr/share/polkit-1/actions" polkit/io.github.izsakirobi.linux-scroll-fix.policy
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE THIRD_PARTY_NOTICES.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md
+  meson install -C build/gui --no-rebuild --destdir "$pkgdir"
+}

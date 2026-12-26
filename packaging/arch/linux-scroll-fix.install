@@ -1,0 +1,17 @@
+post_install() {
+  systemctl daemon-reload || true
+  systemctl enable --now linux-scroll-fix.service || true
+}
+
+post_upgrade() {
+  systemctl daemon-reload || true
+  systemctl try-restart linux-scroll-fix.service || true
+}
+
+pre_remove() {
+  systemctl disable --now linux-scroll-fix.service || true
+}
+
+post_remove() {
+  systemctl daemon-reload || true
+}
