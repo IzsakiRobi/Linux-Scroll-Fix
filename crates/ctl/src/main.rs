@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use linux_scroll_fix_core::{AxisConfig, Config, Direction};
+use linux_scroll_fix_core::{AxisConfig, Config, Direction, MiddleClick};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -34,6 +34,8 @@ enum ControlCommand {
     SetDirection { direction: DirectionArg },
     /// Turn horizontal scrolling with the held middle button on or off.
     SetDragScroll { state: StateArg },
+    /// Choose what a middle click does: a normal click or the GNOME overview.
+    SetMiddleClick { action: MiddleClickArg },
     /// Apply a built-in profile while preserving scroll direction.
     SetProfile { profile: ProfileArg },
     /// Apply a linked custom speed level from 0 (slow) to 8 (fast).
@@ -44,6 +46,21 @@ enum ControlCommand {
 enum StateArg {
     On,
     Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MiddleClickArg {
+    Button,
+    Overview,
+}
+
+impl From<MiddleClickArg> for MiddleClick {
+    fn from(value: MiddleClickArg) -> Self {
+        match value {
+            MiddleClickArg::Button => Self::Button,
+            MiddleClickArg::Overview => Self::Overview,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -114,6 +131,13 @@ fn main() -> Result<()> {
             config.drag_scroll = state == StateArg::On;
             replace_config_and_restart(path, &config)
         }
+        ControlCommand::SetMiddleClick { action } => {
+            require_root()?;
+            let path = Path::new(CONFIG_PATH);
+            let mut config = Config::load(path)?;
+            config.middle_click = action.into();
+            replace_config_and_restart(path, &config)
+        }
         ControlCommand::SetProfile { profile } => {
             require_root()?;
             apply_profile(profile)
@@ -145,6 +169,11 @@ fn print_status() -> Result<()> {
     };
     println!("direction={direction}");
     println!("drag_scroll={}", config.drag_scroll);
+    let middle_click = match config.middle_click {
+        MiddleClick::Button => "button",
+        MiddleClick::Overview => "overview",
+    };
+    println!("middle_click={middle_click}");
     Ok(())
 }
 
@@ -154,6 +183,7 @@ fn keep_user_choices(target: &mut Config, source: &Config) {
     target.horizontal.direction = source.horizontal.direction;
     target.drag_scroll = source.drag_scroll;
     target.drag_scroll_speed = source.drag_scroll_speed;
+    target.middle_click = source.middle_click;
 }
 
 fn apply_profile(profile: ProfileArg) -> Result<()> {
@@ -381,7 +411,7 @@ fn systemctl(arguments: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{ProfileArg, custom_speed_config, keep_user_choices, temporary_path};
-    use linux_scroll_fix_core::{Axis, Config, ScrollEngine};
+    use linux_scroll_fix_core::{Axis, Config, MiddleClick, ScrollEngine};
     use std::path::Path;
 
     #[test]
@@ -401,6 +431,7 @@ mod tests {
         let current = Config {
             drag_scroll: true,
             drag_scroll_speed: 1.5,
+            middle_click: MiddleClick::Overview,
             ..Config::default()
         };
         let mut profile: Config =
@@ -409,6 +440,7 @@ mod tests {
         let saved: Config = toml::from_str(&toml::to_string_pretty(&profile).unwrap()).unwrap();
         assert!(saved.drag_scroll);
         assert_eq!(saved.drag_scroll_speed, 1.5);
+        assert_eq!(saved.middle_click, MiddleClick::Overview);
         assert_eq!(saved, profile);
     }
 

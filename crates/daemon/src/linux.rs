@@ -4,7 +4,7 @@ use evdev::{
     InputId, KeyCode as Key, PropType, RelativeAxisCode as Rel, UinputAbsSetup, enumerate,
     uinput::VirtualDevice,
 };
-use linux_scroll_fix_core::{Axis, Config, ScrollEngine};
+use linux_scroll_fix_core::{Axis, Config, MiddleClick, ScrollEngine};
 use std::{
     io::ErrorKind,
     os::fd::AsRawFd,
@@ -201,8 +201,8 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     verify_source(&source)?;
     source.set_nonblocking(true)?;
     let source_name = source.name().unwrap_or("Unnamed mouse").to_owned();
-    let mut outputs =
-        Outputs::new(&source, &converted_axes(&config)).context("cannot create uinput devices")?;
+    let mut outputs = Outputs::new(&source, &converted_axes(&config), click_key(&config))
+        .context("cannot create uinput devices")?;
     // Outputs exist before the exclusive grab, so setup failure cannot remove the cursor.
     source.grab().context("cannot exclusively grab source")?;
     tracing::info!(device = %path.display(), name = source_name, "capturing mouse");
@@ -247,8 +247,8 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                         match drag.finish_report() {
                             DragChange::None => {}
                             DragChange::Click => {
-                                outputs.forward(&[middle_button(1)])?;
-                                outputs.forward(&[middle_button(0)])?;
+                                outputs.forward(&[drag.click_event(1)])?;
+                                outputs.forward(&[drag.click_event(0)])?;
                             }
                             DragChange::Start(direction) => {
                                 engine.stop();
@@ -472,6 +472,8 @@ enum DragChange {
 /// pointer stays in place because its movement is not passed on meanwhile.
 struct DragScroll {
     enabled: bool,
+    /// Sent in place of the middle button.
+    click_key: Key,
     speed: f64,
     state: DragState,
     change: DragChange,
@@ -482,6 +484,7 @@ impl DragScroll {
     fn new(config: &Config) -> Self {
         Self {
             enabled: config.drag_scroll,
+            click_key: click_key(config),
             speed: config.drag_scroll_speed,
             state: DragState::Idle,
             change: DragChange::None,
@@ -491,15 +494,20 @@ impl DragScroll {
 
     /// Returns true if the event was used here and must not be passed on.
     fn collect(&mut self, event: InputEvent, forwarded: &mut Vec<InputEvent>) -> bool {
+        if event.event_type() == EventType::KEY && event.code() == Key::BTN_MIDDLE.0 {
+            if !self.enabled || !self.button(event.value()) {
+                forwarded.push(self.click_event(event.value()));
+            }
+            return true;
+        }
         if !self.enabled {
             return false;
         }
         match event.event_type() {
-            EventType::KEY if event.code() == Key::BTN_MIDDLE.0 => self.button(event.value()),
             EventType::KEY => {
                 // Another button makes this a chord: deliver the press first.
                 if matches!(self.state, DragState::Held { .. }) && event.value() == 1 {
-                    forwarded.push(middle_button(1));
+                    forwarded.push(self.click_event(1));
                     self.state = DragState::Idle;
                 }
                 false
@@ -508,6 +516,10 @@ impl DragScroll {
             EventType::RELATIVE if event.code() == Rel::REL_Y.0 => self.state != DragState::Idle,
             _ => false,
         }
+    }
+
+    fn click_event(&self, value: i32) -> InputEvent {
+        ev(EventType::KEY, self.click_key.0, value)
     }
 
     fn button(&mut self, value: i32) -> bool {
@@ -571,8 +583,11 @@ impl DragScroll {
     }
 }
 
-fn middle_button(value: i32) -> InputEvent {
-    ev(EventType::KEY, Key::BTN_MIDDLE.0, value)
+fn click_key(config: &Config) -> Key {
+    match config.middle_click {
+        MiddleClick::Button => Key::BTN_MIDDLE,
+        MiddleClick::Overview => Key::KEY_LEFTMETA,
+    }
 }
 
 /// Wheel axes turned into gestures, which the virtual mouse must not offer.
@@ -626,7 +641,7 @@ impl Outputs {
     /// Touches starting near the left or right edge may be rejected as a palm.
     const START_MARGIN_X: i32 = 1200;
 
-    fn new(source: &Device, converted: &[Rel]) -> Result<Self> {
+    fn new(source: &Device, converted: &[Rel], click_key: Key) -> Result<Self> {
         // Preserve all source buttons and key mappings, including remappers
         // that combine keyboard shortcuts with a relative pointer.
         let mut rel = AttributeSet::<Rel>::new();
@@ -641,8 +656,12 @@ impl Outputs {
             .name("Linux Scroll Fix Mouse")
             .input_id(InputId::new(BusType::BUS_USB, 0x1d6b, 0x4d46, 1))
             .with_relative_axes(&rel)?;
-        if let Some(keys) = source.supported_keys() {
-            builder = builder.with_keys(keys)?;
+        if let Some(source_keys) = source.supported_keys() {
+            let mut keys: AttributeSet<Key> = source_keys.iter().collect();
+            if keys.contains(Key::BTN_MIDDLE) {
+                keys.insert(click_key);
+            }
+            builder = builder.with_keys(&keys)?;
         }
         let mouse = builder.build()?;
 
@@ -828,8 +847,8 @@ fn ev(kind: EventType, code: u16, value: i32) -> InputEvent {
 mod tests {
     use super::{
         Axis, Candidate, Config, Discovery, DragChange, DragScroll, EventType, InputEvent, Key,
-        Rel, WheelInput, converted_axes, ev, following_frame, gesture_prime, gesture_should_end,
-        middle_button, poll_timeout_ms, restart_position, select_candidate, usb_source,
+        MiddleClick, Rel, WheelInput, converted_axes, ev, following_frame, gesture_prime,
+        gesture_should_end, poll_timeout_ms, restart_position, select_candidate, usb_source,
         virtual_input_path, wait_for_input,
     };
     use std::{
@@ -997,7 +1016,7 @@ mod tests {
     fn kernel_virtual_source_identity_and_forwarded_capabilities() {
         use super::{AttributeSet, Device, Key, Outputs, Rel, VirtualDevice, is_virtual_input};
         let mut keys = AttributeSet::<Key>::new();
-        for key in [Key::BTN_LEFT, Key::BTN_TASK, Key::KEY_A] {
+        for key in [Key::BTN_LEFT, Key::BTN_MIDDLE, Key::BTN_TASK, Key::KEY_A] {
             keys.insert(key);
         }
         let mut axes = AttributeSet::<Rel>::new();
@@ -1021,8 +1040,12 @@ mod tests {
             .unwrap();
         assert!(is_virtual_input(&path));
         let source = Device::open(path).unwrap();
-        let mut output =
-            Outputs::new(&source, &super::converted_axes(&super::Config::default())).unwrap();
+        let mut output = Outputs::new(
+            &source,
+            &super::converted_axes(&super::Config::default()),
+            Key::KEY_LEFTMETA,
+        )
+        .unwrap();
         let path = output
             .mouse
             .enumerate_dev_nodes_blocking()
@@ -1035,6 +1058,7 @@ mod tests {
         assert!(forwarded_keys.contains(Key::KEY_A));
         assert!(forwarded_keys.contains(Key::BTN_TASK));
         assert!(forwarded_keys.contains(Key::BTN_LEFT));
+        assert!(forwarded_keys.contains(Key::KEY_LEFTMETA));
         let forwarded_axes = forwarded.supported_relative_axes().unwrap();
         assert!(forwarded_axes.contains(Rel::REL_X));
         assert!(forwarded_axes.contains(Rel::REL_Y));
@@ -1160,6 +1184,62 @@ mod tests {
             drag_scroll: true,
             ..Config::default()
         })
+    }
+
+    fn overview(drag_scroll: bool) -> DragScroll {
+        DragScroll::new(&Config {
+            drag_scroll,
+            middle_click: MiddleClick::Overview,
+            ..Config::default()
+        })
+    }
+
+    fn middle_button(value: i32) -> InputEvent {
+        ev(EventType::KEY, Key::BTN_MIDDLE.0, value)
+    }
+
+    #[test]
+    fn overview_opens_on_a_click_but_never_after_a_drag() {
+        let mut drag = overview(true);
+        assert_eq!(step(&mut drag, middle_button(1)).1, []);
+        assert_eq!(
+            step(&mut drag, middle_button(0)),
+            (DragChange::Click, vec![])
+        );
+        assert_eq!(drag.click_event(1).code(), Key::KEY_LEFTMETA.0);
+
+        // Even if the mouse returns to where the drag started.
+        step(&mut drag, middle_button(1));
+        step(&mut drag, moved(30));
+        step(&mut drag, moved(-30));
+        assert_eq!(
+            step(&mut drag, middle_button(0)),
+            (DragChange::End { travel: 30.0 }, vec![])
+        );
+    }
+
+    #[test]
+    fn overview_key_is_always_released() {
+        let left = ev(EventType::KEY, Key::BTN_LEFT.0, 1);
+        let mut drag = overview(true);
+        step(&mut drag, middle_button(1));
+        assert_eq!(
+            step(&mut drag, left).1,
+            [(Key::KEY_LEFTMETA.0, 1), (Key::BTN_LEFT.0, 1)]
+        );
+        assert_eq!(
+            step(&mut drag, middle_button(0)).1,
+            [(Key::KEY_LEFTMETA.0, 0)]
+        );
+
+        // It also works with drag scrolling turned off.
+        let mut plain = overview(false);
+        for value in [1, 0] {
+            assert_eq!(
+                step(&mut plain, middle_button(value)).1,
+                [(Key::KEY_LEFTMETA.0, value)]
+            );
+        }
     }
 
     fn moved(x: i32) -> InputEvent {

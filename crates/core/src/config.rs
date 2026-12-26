@@ -10,6 +10,16 @@ pub enum Direction {
     Natural,
 }
 
+/// What a middle click does.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MiddleClick {
+    #[default]
+    Button,
+    /// Press Super, which opens the overview in GNOME.
+    Overview,
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccelerationCurve {
@@ -95,6 +105,7 @@ pub struct Config {
     /// Hold the middle button and move sideways to scroll horizontally.
     pub drag_scroll: bool,
     pub drag_scroll_speed: f64,
+    pub middle_click: MiddleClick,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_speed_level: Option<u8>,
     pub device_name_patterns: Vec<String>,
@@ -115,6 +126,7 @@ impl Default for Config {
             max_pending: 320.0,
             drag_scroll: false,
             drag_scroll_speed: 1.0,
+            middle_click: MiddleClick::Button,
             custom_speed_level: None,
             device_name_patterns: vec![],
             vertical: AxisConfig::default(),
