@@ -17,7 +17,7 @@
   <releases>
     <release version="0.6.0" date="2026-12-26">
       <description>
-        <p>Adds horizontal scrolling by dragging with the middle button, an optional middle-click GNOME overview, high-resolution wheel support, and lower idle CPU use.</p>
+        <p>Adds horizontal scrolling by dragging with the middle button, a browser-friendly drag mode, an optional middle-click GNOME overview, high-resolution wheel support, and lower idle CPU use.</p>
       </description>
     </release>
     <release version="0.5.3" date="2026-09-26">

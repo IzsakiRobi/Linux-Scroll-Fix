@@ -105,6 +105,8 @@ pub struct Config {
     /// Hold the middle button and move sideways to scroll horizontally.
     pub drag_scroll: bool,
     pub drag_scroll_speed: f64,
+    /// Send drags as wheel movement, which browsers do not take for a swipe.
+    pub drag_scroll_wheel: bool,
     pub middle_click: MiddleClick,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_speed_level: Option<u8>,
@@ -126,6 +128,7 @@ impl Default for Config {
             max_pending: 320.0,
             drag_scroll: false,
             drag_scroll_speed: 1.0,
+            drag_scroll_wheel: false,
             middle_click: MiddleClick::Button,
             custom_speed_level: None,
             device_name_patterns: vec![],

@@ -8,6 +8,7 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
     private Adw.ActionRow speed_row;
     private Adw.ComboRow direction_row;
     private Adw.SwitchRow drag_row;
+    private Adw.SwitchRow drag_wheel_row;
     private Adw.SwitchRow overview_row;
     private Gtk.Scale speed_scale;
     private Adw.ToastOverlay toast_overlay;
@@ -21,7 +22,7 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
             application: application,
             title: "Linux Scroll Fix",
             default_width: 520,
-            default_height: 570
+            default_height: 640
         );
 
         var toolbar_view = new Adw.ToolbarView ();
@@ -103,6 +104,12 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
         drag_row.subtitle = "Hold the wheel button and move sideways to scroll horizontally";
         general_group.add (drag_row);
 
+        drag_wheel_row = new Adw.SwitchRow ();
+        drag_wheel_row.title = "Browser-Friendly Dragging";
+        drag_wheel_row.subtitle = "Keep sideways drags from going back or forward in browsers";
+        drag_row.bind_property ("active", drag_wheel_row, "sensitive", BindingFlags.SYNC_CREATE);
+        general_group.add (drag_wheel_row);
+
         overview_row = new Adw.SwitchRow ();
         overview_row.title = "Middle-Button Overview";
         overview_row.subtitle = "Click the wheel button to open the GNOME overview";
@@ -134,6 +141,12 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
         drag_row.notify["active"].connect (() => {
             if (!updating && !busy) {
                 change_drag_scroll.begin (drag_row.active);
+            }
+        });
+
+        drag_wheel_row.notify["active"].connect (() => {
+            if (!updating && !busy) {
+                change_drag_wheel.begin (drag_wheel_row.active);
             }
         });
 
@@ -187,6 +200,7 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
             update_speed_subtitle (speed_level, profile);
             direction_row.selected = direction == "natural" ? 1 : 0;
             drag_row.active = read_state (output, "drag_scroll") == "true";
+            drag_wheel_row.active = read_state (output, "drag_wheel") == "true";
             overview_row.active = read_state (output, "middle_click") == "overview";
             updating = false;
 
@@ -236,6 +250,17 @@ private class LinuxScrollFixWindow : Adw.ApplicationWindow {
         set_busy (true);
         try {
             yield run_command ({ PKEXEC, HELPER, "set-drag-scroll", enable ? "on" : "off" });
+            show_status ("Drag scrolling updated");
+        } catch (Error error) {
+            show_error (error.message);
+        }
+        yield refresh_state ();
+    }
+
+    private async void change_drag_wheel (bool enable) {
+        set_busy (true);
+        try {
+            yield run_command ({ PKEXEC, HELPER, "set-drag-wheel", enable ? "on" : "off" });
             show_status ("Drag scrolling updated");
         } catch (Error error) {
             show_error (error.message);

@@ -48,6 +48,8 @@ With remappers such as keyd, select an available virtual mouse output and exclud
 
 Turn on **Middle-Button Drag Scrolling** in the app (or set `drag_scroll = true`), then hold the wheel button and move the mouse sideways to scroll horizontally. The pointer stays in place, and a plain middle click still works. Change the speed with `drag_scroll_speed`. It is off by default because it replaces middle-button dragging in apps such as Blender.
 
+If a browser goes back or forward when you drag on a page that cannot scroll sideways, turn on **Browser-Friendly Dragging** (`drag_scroll_wheel = true`). Drags are then sent as wheel movement, without the touchpad's kinetic scrolling.
+
 Turn on **Middle-Button Overview** (or set `middle_click = "overview"`) to open the GNOME overview with a middle click. The overview opens when the button is released, but not after a drag. Remove any middle-button mapping from remappers such as keyd first, otherwise the button never reaches Linux Scroll Fix.
 
 ## Firefox / Thunderbird

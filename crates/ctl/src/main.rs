@@ -34,6 +34,8 @@ enum ControlCommand {
     SetDirection { direction: DirectionArg },
     /// Turn horizontal scrolling with the held middle button on or off.
     SetDragScroll { state: StateArg },
+    /// Send drags as wheel movement, so browsers do not go back or forward.
+    SetDragWheel { state: StateArg },
     /// Choose what a middle click does: a normal click or the GNOME overview.
     SetMiddleClick { action: MiddleClickArg },
     /// Apply a built-in profile while preserving scroll direction.
@@ -131,6 +133,13 @@ fn main() -> Result<()> {
             config.drag_scroll = state == StateArg::On;
             replace_config_and_restart(path, &config)
         }
+        ControlCommand::SetDragWheel { state } => {
+            require_root()?;
+            let path = Path::new(CONFIG_PATH);
+            let mut config = Config::load(path)?;
+            config.drag_scroll_wheel = state == StateArg::On;
+            replace_config_and_restart(path, &config)
+        }
         ControlCommand::SetMiddleClick { action } => {
             require_root()?;
             let path = Path::new(CONFIG_PATH);
@@ -169,6 +178,7 @@ fn print_status() -> Result<()> {
     };
     println!("direction={direction}");
     println!("drag_scroll={}", config.drag_scroll);
+    println!("drag_wheel={}", config.drag_scroll_wheel);
     let middle_click = match config.middle_click {
         MiddleClick::Button => "button",
         MiddleClick::Overview => "overview",
@@ -183,6 +193,7 @@ fn keep_user_choices(target: &mut Config, source: &Config) {
     target.horizontal.direction = source.horizontal.direction;
     target.drag_scroll = source.drag_scroll;
     target.drag_scroll_speed = source.drag_scroll_speed;
+    target.drag_scroll_wheel = source.drag_scroll_wheel;
     target.middle_click = source.middle_click;
 }
 
@@ -431,6 +442,7 @@ mod tests {
         let current = Config {
             drag_scroll: true,
             drag_scroll_speed: 1.5,
+            drag_scroll_wheel: true,
             middle_click: MiddleClick::Overview,
             ..Config::default()
         };
@@ -440,6 +452,7 @@ mod tests {
         let saved: Config = toml::from_str(&toml::to_string_pretty(&profile).unwrap()).unwrap();
         assert!(saved.drag_scroll);
         assert_eq!(saved.drag_scroll_speed, 1.5);
+        assert!(saved.drag_scroll_wheel);
         assert_eq!(saved.middle_click, MiddleClick::Overview);
         assert_eq!(saved, profile);
     }

@@ -201,8 +201,7 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     verify_source(&source)?;
     source.set_nonblocking(true)?;
     let source_name = source.name().unwrap_or("Unnamed mouse").to_owned();
-    let mut outputs = Outputs::new(&source, &converted_axes(&config), click_key(&config))
-        .context("cannot create uinput devices")?;
+    let mut outputs = Outputs::new(&source, &config).context("cannot create uinput devices")?;
     // Outputs exist before the exclusive grab, so setup failure cannot remove the cursor.
     source.grab().context("cannot exclusively grab source")?;
     tracing::info!(device = %path.display(), name = source_name, "capturing mouse");
@@ -255,15 +254,19 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                                 if gesture {
                                     outputs.end()?;
                                 }
-                                outputs.begin_drag(direction, gesture_prime_units)?;
-                                gesture = true;
+                                gesture = !drag.as_wheel;
+                                if gesture {
+                                    outputs.begin_drag(direction, gesture_prime_units)?;
+                                }
                             }
                             DragChange::End { travel } => {
                                 let rest = drag.take_movement();
                                 if rest != 0 {
-                                    outputs.scroll(rest, 0)?;
+                                    drag.send(&mut outputs, rest)?;
                                 }
-                                if travel >= MIN_LIFT_TRAVEL {
+                                if drag.as_wheel {
+                                    // No virtual fingers to lift.
+                                } else if travel >= MIN_LIFT_TRAVEL {
                                     // Lifting at once lets apps continue with
                                     // their own kinetic scrolling.
                                     outputs.end()?;
@@ -305,7 +308,8 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
                 next_frame = following_frame(next_frame, now, frame_time);
             }
             if drag.has_movement() && now >= next_frame {
-                outputs.scroll(drag.take_movement(), 0)?;
+                let movement = drag.take_movement();
+                drag.send(&mut outputs, movement)?;
                 next_frame = following_frame(next_frame, now, frame_time);
             }
             if gesture
@@ -447,6 +451,8 @@ impl WheelInput {
 const DRAG_THRESHOLD: i32 = 20;
 /// Drag distance after which lifting the virtual fingers cannot be a tap.
 const MIN_LIFT_TRAVEL: f64 = 60.0;
+/// High-resolution wheel units per mouse count when drags are sent as a wheel.
+const DRAG_WHEEL_UNITS: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DragState {
@@ -472,6 +478,10 @@ enum DragChange {
 /// pointer stays in place because its movement is not passed on meanwhile.
 struct DragScroll {
     enabled: bool,
+    /// Send wheel movement instead of a touchpad gesture.
+    as_wheel: bool,
+    /// Wheel units that do not add up to a whole detent yet.
+    partial_detent: i32,
     /// Sent in place of the middle button.
     click_key: Key,
     speed: f64,
@@ -484,6 +494,8 @@ impl DragScroll {
     fn new(config: &Config) -> Self {
         Self {
             enabled: config.drag_scroll,
+            as_wheel: config.drag_scroll_wheel,
+            partial_detent: 0,
             click_key: click_key(config),
             speed: config.drag_scroll_speed,
             state: DragState::Idle,
@@ -527,6 +539,7 @@ impl DragScroll {
             (1, DragState::Idle) => {
                 self.state = DragState::Held { moved: 0 };
                 self.movement = 0.0;
+                self.partial_detent = 0;
                 true
             }
             // A release after a chord belongs to the press already delivered.
@@ -580,6 +593,28 @@ impl DragScroll {
         let whole = self.movement.trunc();
         self.movement -= whole;
         whole as i32
+    }
+
+    fn send(&mut self, outputs: &mut Outputs, movement: i32) -> Result<()> {
+        if self.as_wheel {
+            outputs.forward(&self.wheel_events(movement))
+        } else {
+            outputs.scroll(movement, 0)
+        }
+    }
+
+    /// The content follows the hand: moving right scrolls to the left. Like the
+    /// kernel, report whole detents next to the high-resolution movement.
+    fn wheel_events(&mut self, movement: i32) -> Vec<InputEvent> {
+        let units = -movement * DRAG_WHEEL_UNITS;
+        self.partial_detent += units;
+        let detents = self.partial_detent / UNITS_PER_DETENT as i32;
+        self.partial_detent %= UNITS_PER_DETENT as i32;
+        let mut events = vec![ev(EventType::RELATIVE, Rel::REL_HWHEEL_HI_RES.0, units)];
+        if detents != 0 {
+            events.push(ev(EventType::RELATIVE, Rel::REL_HWHEEL.0, detents));
+        }
+        events
     }
 }
 
@@ -641,7 +676,8 @@ impl Outputs {
     /// Touches starting near the left or right edge may be rejected as a palm.
     const START_MARGIN_X: i32 = 1200;
 
-    fn new(source: &Device, converted: &[Rel], click_key: Key) -> Result<Self> {
+    fn new(source: &Device, config: &Config) -> Result<Self> {
+        let converted = converted_axes(config);
         // Preserve all source buttons and key mappings, including remappers
         // that combine keyboard shortcuts with a relative pointer.
         let mut rel = AttributeSet::<Rel>::new();
@@ -652,6 +688,10 @@ impl Outputs {
                 }
             }
         }
+        if config.drag_scroll && config.drag_scroll_wheel {
+            rel.insert(Rel::REL_HWHEEL);
+            rel.insert(Rel::REL_HWHEEL_HI_RES);
+        }
         let mut builder = VirtualDevice::builder()?
             .name("Linux Scroll Fix Mouse")
             .input_id(InputId::new(BusType::BUS_USB, 0x1d6b, 0x4d46, 1))
@@ -659,7 +699,7 @@ impl Outputs {
         if let Some(source_keys) = source.supported_keys() {
             let mut keys: AttributeSet<Key> = source_keys.iter().collect();
             if keys.contains(Key::BTN_MIDDLE) {
-                keys.insert(click_key);
+                keys.insert(click_key(config));
             }
             builder = builder.with_keys(&keys)?;
         }
@@ -1040,12 +1080,13 @@ mod tests {
             .unwrap();
         assert!(is_virtual_input(&path));
         let source = Device::open(path).unwrap();
-        let mut output = Outputs::new(
-            &source,
-            &super::converted_axes(&super::Config::default()),
-            Key::KEY_LEFTMETA,
-        )
-        .unwrap();
+        let config = Config {
+            drag_scroll: true,
+            drag_scroll_wheel: true,
+            middle_click: MiddleClick::Overview,
+            ..Config::default()
+        };
+        let mut output = Outputs::new(&source, &config).unwrap();
         let path = output
             .mouse
             .enumerate_dev_nodes_blocking()
@@ -1063,6 +1104,7 @@ mod tests {
         assert!(forwarded_axes.contains(Rel::REL_X));
         assert!(forwarded_axes.contains(Rel::REL_Y));
         assert!(!forwarded_axes.contains(Rel::REL_WHEEL));
+        assert!(forwarded_axes.contains(Rel::REL_HWHEEL_HI_RES));
     }
 
     #[test]
@@ -1294,6 +1336,23 @@ mod tests {
             (DragChange::End { travel: 40.0 }, vec![])
         );
         assert!(!drag.dragging());
+    }
+
+    #[test]
+    fn wheel_drags_report_fine_steps_and_whole_detents() {
+        let mut drag = drag_scroll();
+        let mut sent = |movement| -> Vec<(u16, i32)> {
+            drag.wheel_events(movement)
+                .iter()
+                .map(|e| (e.code(), e.value()))
+                .collect()
+        };
+        let fine = Rel::REL_HWHEEL_HI_RES.0;
+        assert_eq!(sent(40), [(fine, -80)]);
+        assert_eq!(sent(40), [(fine, -80), (Rel::REL_HWHEEL.0, -1)]);
+        // 40 of 120 units are left over; turning back uses them up first.
+        assert_eq!(sent(-20), [(fine, 40)]);
+        assert_eq!(sent(-60), [(fine, 120), (Rel::REL_HWHEEL.0, 1)]);
     }
 
     #[test]
