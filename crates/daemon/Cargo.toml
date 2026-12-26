@@ -15,6 +15,7 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev.workspace = true
+libc.workspace = true
 
 [[bin]]
 name = "linux-scroll-fixd"

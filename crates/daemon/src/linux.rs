@@ -7,6 +7,7 @@ use evdev::{
 use linux_scroll_fix_core::{Axis, Config, ScrollEngine};
 use std::{
     io::ErrorKind,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -200,7 +201,8 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     verify_source(&source)?;
     source.set_nonblocking(true)?;
     let source_name = source.name().unwrap_or("Unnamed mouse").to_owned();
-    let mut outputs = Outputs::new(&source).context("cannot create uinput devices")?;
+    let mut outputs =
+        Outputs::new(&source, &converted_axes(&config)).context("cannot create uinput devices")?;
     // Outputs exist before the exclusive grab, so setup failure cannot remove the cursor.
     source.grab().context("cannot exclusively grab source")?;
     tracing::info!(device = %path.display(), name = source_name, "capturing mouse");
@@ -210,30 +212,47 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     let gesture_idle = Duration::from_secs_f64(config.gesture_idle_ms / 1000.0);
     let gesture_prime_units = config.gesture_prime_units;
     let mut next_frame = Instant::now();
+    let mut wheel = WheelInput::new(&config);
     let mut engine = ScrollEngine::new(config);
     let mut gesture = false;
     let mut last_scroll_input = None;
+    let mut forwarded = Vec::new();
     let result = (|| -> Result<()> {
         loop {
+            let deadline = if engine.active() {
+                Some(next_frame)
+            } else if gesture {
+                last_scroll_input.map(|last| last + gesture_idle)
+            } else {
+                None
+            };
+            wait_for_input(&source, deadline)?;
+
             match source.fetch_events() {
                 Ok(events) => {
                     for event in events {
-                        if event.event_type() == EventType::RELATIVE
-                            && event.code() == Rel::REL_WHEEL.0
-                        {
-                            last_scroll_input = Some(Instant::now());
-                            engine.input(Axis::Vertical, event.value(), elapsed_ms(started));
-                        } else if event.event_type() == EventType::RELATIVE
-                            && event.code() == Rel::REL_HWHEEL.0
-                        {
-                            last_scroll_input = Some(Instant::now());
-                            engine.input(Axis::Horizontal, event.value(), elapsed_ms(started));
-                        } else if event.event_type() == EventType::RELATIVE
-                            && matches!(event.code(), x if x == Rel::REL_WHEEL_HI_RES.0 || x == Rel::REL_HWHEEL_HI_RES.0)
-                        {
-                            // Ignore the high-resolution companion of a legacy detent to avoid double input.
-                        } else if event.event_type() != EventType::SYNCHRONIZATION {
-                            outputs.forward(event)?;
+                        if event.event_type() != EventType::SYNCHRONIZATION {
+                            if !wheel.collect(event) {
+                                forwarded.push(event);
+                            }
+                            continue;
+                        }
+                        // One report stays one report, so diagonal movement
+                        // is not split into a horizontal and a vertical step.
+                        if !forwarded.is_empty() {
+                            outputs.forward(&forwarded)?;
+                            forwarded.clear();
+                        }
+                        for (axis, ticks) in wheel.finish_report() {
+                            if ticks == 0.0 {
+                                continue;
+                            }
+                            let now = Instant::now();
+                            if !engine.active() {
+                                next_frame = now;
+                            }
+                            last_scroll_input = Some(now);
+                            engine.input(axis, ticks, elapsed_ms(started));
                         }
                     }
                 }
@@ -242,28 +261,27 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
             }
 
             let now = Instant::now();
-            if now >= next_frame {
+            if engine.active() && now >= next_frame {
                 let frame = engine.frame(elapsed_ms(started));
-                if (frame.vertical != 0 || frame.horizontal != 0) && !gesture {
-                    outputs.begin(frame.horizontal, frame.vertical, gesture_prime_units)?;
-                    gesture = true;
-                }
                 if frame.vertical != 0 || frame.horizontal != 0 {
+                    if !gesture {
+                        outputs.begin(frame.horizontal, frame.vertical, gesture_prime_units)?;
+                        gesture = true;
+                    }
                     outputs.scroll(frame.horizontal, frame.vertical)?;
                 }
-                if gesture
-                    && gesture_should_end(
-                        engine.active(),
-                        last_scroll_input.map(|last| now.duration_since(last)),
-                        gesture_idle,
-                    )
-                {
-                    outputs.end()?;
-                    gesture = false;
-                }
-                next_frame = now + frame_time;
+                next_frame = following_frame(next_frame, now, frame_time);
             }
-            thread::sleep(Duration::from_millis(1));
+            if gesture
+                && gesture_should_end(
+                    engine.active(),
+                    last_scroll_input.map(|last| now.duration_since(last)),
+                    gesture_idle,
+                )
+            {
+                outputs.end()?;
+                gesture = false;
+            }
         }
     })();
     if gesture {
@@ -271,6 +289,132 @@ pub fn run(config: Config, path: &Path, grab: bool) -> Result<()> {
     }
     let _ = source.ungrab();
     result
+}
+
+/// Sleep until the source has events or the deadline passes. Without a deadline
+/// the process stays asleep, so an unused mouse costs no CPU time.
+fn wait_for_input(source: &impl AsRawFd, deadline: Option<Instant>) -> Result<()> {
+    let mut poll = libc::pollfd {
+        fd: source.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = deadline.map_or(-1, |deadline| {
+        poll_timeout_ms(deadline.saturating_duration_since(Instant::now()))
+    });
+    // SAFETY: `poll` is one valid pollfd and its descriptor outlives the call.
+    if unsafe { libc::poll(&mut poll, 1, timeout) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error).context("cannot wait for source events");
+        }
+    }
+    Ok(())
+}
+
+/// Round up: waking early would spin until the deadline is really reached.
+fn poll_timeout_ms(remaining: Duration) -> i32 {
+    remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(i32::MAX as u128) as i32
+}
+
+/// Keep a steady rhythm, but do not catch up on frames missed by a long delay.
+fn following_frame(planned: Instant, now: Instant, frame_time: Duration) -> Instant {
+    let next = planned + frame_time;
+    if next > now { next } else { now + frame_time }
+}
+
+const UNITS_PER_DETENT: f64 = 120.0;
+
+/// Wheel movement of one axis within the current input report.
+struct WheelAxis {
+    axis: Axis,
+    enabled: bool,
+    detents: i32,
+    high_res: i32,
+    has_high_res: bool,
+}
+
+impl WheelAxis {
+    fn new(axis: Axis, enabled: bool) -> Self {
+        Self {
+            axis,
+            enabled,
+            detents: 0,
+            high_res: 0,
+            has_high_res: false,
+        }
+    }
+
+    /// The kernel reports the same movement twice: in detents and in 1/120
+    /// detents. Use the fine value, unless this source has never sent one.
+    fn take_ticks(&mut self) -> f64 {
+        let ticks = if self.has_high_res {
+            self.high_res as f64 / UNITS_PER_DETENT
+        } else {
+            self.detents as f64
+        };
+        self.detents = 0;
+        self.high_res = 0;
+        ticks
+    }
+}
+
+struct WheelInput {
+    vertical: WheelAxis,
+    horizontal: WheelAxis,
+}
+
+impl WheelInput {
+    fn new(config: &Config) -> Self {
+        Self {
+            vertical: WheelAxis::new(Axis::Vertical, config.vertical.enabled),
+            horizontal: WheelAxis::new(Axis::Horizontal, config.horizontal.enabled),
+        }
+    }
+
+    /// Returns false for events that must be passed on unchanged, including
+    /// the wheel events of a disabled axis.
+    fn collect(&mut self, event: InputEvent) -> bool {
+        if event.event_type() != EventType::RELATIVE {
+            return false;
+        }
+        let (axis, high_res) = match Rel(event.code()) {
+            Rel::REL_WHEEL => (&mut self.vertical, false),
+            Rel::REL_WHEEL_HI_RES => (&mut self.vertical, true),
+            Rel::REL_HWHEEL => (&mut self.horizontal, false),
+            Rel::REL_HWHEEL_HI_RES => (&mut self.horizontal, true),
+            _ => return false,
+        };
+        if !axis.enabled {
+            return false;
+        }
+        if high_res {
+            axis.high_res += event.value();
+            axis.has_high_res = true;
+        } else {
+            axis.detents += event.value();
+        }
+        true
+    }
+
+    fn finish_report(&mut self) -> [(Axis, f64); 2] {
+        [&mut self.vertical, &mut self.horizontal].map(|axis| (axis.axis, axis.take_ticks()))
+    }
+}
+
+/// Wheel axes turned into gestures, which the virtual mouse must not offer.
+fn converted_axes(config: &Config) -> Vec<Rel> {
+    let mut axes = Vec::new();
+    if config.vertical.enabled {
+        axes.extend([Rel::REL_WHEEL, Rel::REL_WHEEL_HI_RES]);
+    }
+    if config.horizontal.enabled {
+        axes.extend([Rel::REL_HWHEEL, Rel::REL_HWHEEL_HI_RES]);
+    }
+    axes
 }
 
 fn elapsed_ms(start: Instant) -> f64 {
@@ -310,20 +454,13 @@ impl Outputs {
     const GAP: i32 = 400;
     const MARGIN: i32 = 600;
 
-    fn new(source: &Device) -> Result<Self> {
+    fn new(source: &Device, converted: &[Rel]) -> Result<Self> {
         // Preserve all source buttons and key mappings, including remappers
         // that combine keyboard shortcuts with a relative pointer.
         let mut rel = AttributeSet::<Rel>::new();
         if let Some(axes) = source.supported_relative_axes() {
             for axis in axes.iter() {
-                if ![
-                    Rel::REL_WHEEL,
-                    Rel::REL_HWHEEL,
-                    Rel::REL_WHEEL_HI_RES,
-                    Rel::REL_HWHEEL_HI_RES,
-                ]
-                .contains(&axis)
-                {
+                if !converted.contains(&axis) {
                     rel.insert(axis);
                 }
             }
@@ -377,8 +514,8 @@ impl Outputs {
         })
     }
 
-    fn forward(&mut self, event: InputEvent) -> Result<()> {
-        self.mouse.emit(&[event])?;
+    fn forward(&mut self, events: &[InputEvent]) -> Result<()> {
+        self.mouse.emit(events)?;
         Ok(())
     }
 
@@ -511,10 +648,16 @@ fn ev(kind: EventType, code: u16, value: i32) -> InputEvent {
 #[cfg(test)]
 mod tests {
     use super::{
-        Candidate, Discovery, gesture_prime, gesture_should_end, restart_position,
-        select_candidate, usb_source, virtual_input_path,
+        Axis, Candidate, Config, Discovery, EventType, Rel, WheelInput, converted_axes, ev,
+        following_frame, gesture_prime, gesture_should_end, poll_timeout_ms, restart_position,
+        select_candidate, usb_source, virtual_input_path, wait_for_input,
     };
-    use std::{path::Path, time::Duration};
+    use std::{
+        io::Write,
+        os::unix::net::UnixStream,
+        path::Path,
+        time::{Duration, Instant},
+    };
 
     fn physical(event: u8, phys: &str) -> Candidate {
         Candidate {
@@ -698,7 +841,8 @@ mod tests {
             .unwrap();
         assert!(is_virtual_input(&path));
         let source = Device::open(path).unwrap();
-        let mut output = Outputs::new(&source).unwrap();
+        let mut output =
+            Outputs::new(&source, &super::converted_axes(&super::Config::default())).unwrap();
         let path = output
             .mouse
             .enumerate_dev_nodes_blocking()
@@ -749,5 +893,85 @@ mod tests {
         assert_eq!(gesture_prime(1, 48), 48);
         assert_eq!(gesture_prime(-1, 48), -48);
         assert_eq!(gesture_prime(0, 48), 0);
+    }
+
+    fn report(wheel: &mut WheelInput, events: &[(Rel, i32)]) -> (f64, f64) {
+        for (axis, value) in events {
+            assert!(wheel.collect(ev(EventType::RELATIVE, axis.0, *value)));
+        }
+        let [(Axis::Vertical, vertical), (Axis::Horizontal, horizontal)] = wheel.finish_report()
+        else {
+            panic!("unexpected axis order");
+        };
+        (vertical, horizontal)
+    }
+
+    #[test]
+    fn plain_wheels_report_whole_detents() {
+        let mut wheel = WheelInput::new(&Config::default());
+        assert_eq!(report(&mut wheel, &[(Rel::REL_WHEEL, -1)]), (-1.0, 0.0));
+        assert_eq!(report(&mut wheel, &[(Rel::REL_HWHEEL, 2)]), (0.0, 2.0));
+        assert_eq!(report(&mut wheel, &[]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn high_resolution_movement_is_never_counted_twice() {
+        let mut wheel = WheelInput::new(&Config::default());
+        let detent = [(Rel::REL_WHEEL, 1), (Rel::REL_WHEEL_HI_RES, 120)];
+        assert_eq!(report(&mut wheel, &detent), (1.0, 0.0));
+        let step = [(Rel::REL_WHEEL_HI_RES, 15)];
+        assert_eq!(report(&mut wheel, &step), (0.125, 0.0));
+        // A detent reported separately repeats steps that were already used.
+        assert_eq!(report(&mut wheel, &[(Rel::REL_WHEEL, 1)]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_disabled_axis_is_passed_through() {
+        let mut config = Config::default();
+        config.horizontal.enabled = false;
+        let mut wheel = WheelInput::new(&config);
+        assert!(!wheel.collect(ev(EventType::RELATIVE, Rel::REL_HWHEEL.0, 1)));
+        assert!(!wheel.collect(ev(EventType::RELATIVE, Rel::REL_HWHEEL_HI_RES.0, 120)));
+        assert!(wheel.collect(ev(EventType::RELATIVE, Rel::REL_WHEEL.0, 1)));
+        assert_eq!(
+            converted_axes(&config),
+            [Rel::REL_WHEEL, Rel::REL_WHEEL_HI_RES]
+        );
+    }
+
+    #[test]
+    fn pointer_movement_is_not_wheel_input() {
+        let mut wheel = WheelInput::new(&Config::default());
+        assert!(!wheel.collect(ev(EventType::RELATIVE, Rel::REL_X.0, 5)));
+        assert!(!wheel.collect(ev(EventType::KEY, 0x110, 1)));
+    }
+
+    #[test]
+    fn waiting_ends_at_the_deadline_or_on_input() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(30);
+        wait_for_input(&reader, Some(deadline)).unwrap();
+        assert!(Instant::now() >= deadline);
+        writer.write_all(b"x").unwrap();
+        // Would block forever if pending input did not wake it.
+        wait_for_input(&reader, None).unwrap();
+    }
+
+    #[test]
+    fn poll_timeouts_round_up() {
+        assert_eq!(poll_timeout_ms(Duration::ZERO), 0);
+        assert_eq!(poll_timeout_ms(Duration::from_micros(200)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_micros(8333)), 9);
+    }
+
+    #[test]
+    fn frames_keep_their_rhythm_without_catching_up() {
+        let start = Instant::now();
+        let frame = Duration::from_millis(8);
+        let late = start + Duration::from_millis(1);
+        assert_eq!(following_frame(start, late, frame), start + frame);
+        let stalled = start + Duration::from_millis(100);
+        assert_eq!(following_frame(start, stalled, frame), stalled + frame);
     }
 }

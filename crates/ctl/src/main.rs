@@ -419,7 +419,7 @@ mod tests {
         let mut previous_distance = 0;
         for level in 0..=8 {
             let mut engine = ScrollEngine::new(custom_speed_config(&precise, level));
-            engine.input(Axis::Vertical, 1, 0.0);
+            engine.input(Axis::Vertical, 1.0, 0.0);
             let distance: i32 = (1..=240)
                 .map(|frame| engine.frame(frame as f64 * 8.333).vertical)
                 .sum();

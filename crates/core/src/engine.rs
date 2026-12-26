@@ -4,6 +4,14 @@
 
 use crate::{AccelerationCurve, AnalyzerMode, AxisConfig, Config, Direction};
 
+/// `smoothing` and `tail_smoothing` are the share of the remaining distance
+/// released per frame at this rate. Other frame rates are scaled to match.
+const REFERENCE_HZ: f64 = 120.0;
+/// Longest step a single frame may cover, so a stalled process cannot jump.
+const MAX_FRAME_MS: f64 = 50.0;
+/// Share of a detent collected before a high-resolution speed sample is taken.
+const SPEED_SAMPLE_TICKS: f64 = 0.5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
     Vertical,
@@ -24,6 +32,18 @@ struct AxisState {
     last_input_ms: Option<f64>,
     direction: i8,
     analyzer: TickAnalyzer,
+    speed: SpeedSample,
+    /// The last input was a fraction of a detent, so more is likely to follow.
+    partial_input: bool,
+    /// Too little is pending to be visible; it waits for the next input.
+    resting: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SpeedSample {
+    ticks: f64,
+    elapsed_ms: f64,
+    interval_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +95,7 @@ pub struct ScrollEngine {
     config: Config,
     vertical: AxisState,
     horizontal: AxisState,
+    last_frame_ms: Option<f64>,
 }
 
 impl ScrollEngine {
@@ -83,14 +104,16 @@ impl ScrollEngine {
             config,
             vertical: AxisState::default(),
             horizontal: AxisState::default(),
+            last_frame_ms: None,
         }
     }
     pub fn replace_config(&mut self, config: Config) {
         self.config = config;
     }
 
-    pub fn input(&mut self, axis: Axis, ticks: i32, now_ms: f64) {
-        if ticks == 0 {
+    /// Add wheel movement in detents. High-resolution wheels report fractions.
+    pub fn input(&mut self, axis: Axis, ticks: f64, now_ms: f64) {
+        if ticks == 0.0 {
             return;
         }
         let cfg = match axis {
@@ -110,31 +133,66 @@ impl ScrollEngine {
             state.pending = 0.0;
             state.fractional = 0.0;
             state.analyzer.reset();
+            state.speed = SpeedSample::default();
         }
         state.direction = sign;
         state.last_tick_ms = Some(now_ms);
         state.last_input_ms = Some(now_ms);
-        let analyzed_interval = interval.map(|dt| state.analyzer.observe(dt, &cfg));
+        state.partial_input = ticks.abs() < 1.0;
+        state.resting = false;
+        let analyzed_interval = interval.and_then(|dt| state.detent_interval(ticks, dt, &cfg));
         let direction = if cfg.direction == Direction::Natural {
             -1.0
         } else {
             1.0
         };
-        state.pending += ticks as f64 * tick_distance(&cfg, analyzed_interval) * direction;
+        state.pending += ticks * tick_distance(&cfg, analyzed_interval) * direction;
         state.pending = state
             .pending
             .clamp(-self.config.max_pending, self.config.max_pending);
     }
 
     pub fn frame(&mut self, now_ms: f64) -> Frame {
-        Frame {
-            vertical: advance(&self.config, &mut self.vertical, now_ms),
-            horizontal: advance(&self.config, &mut self.horizontal, now_ms),
-        }
+        let frame_ms = self
+            .last_frame_ms
+            .map_or(1000.0 / self.config.target_hz as f64, |last| now_ms - last)
+            .clamp(0.0, MAX_FRAME_MS);
+        let frame = Frame {
+            vertical: advance(&self.config, &mut self.vertical, now_ms, frame_ms),
+            horizontal: advance(&self.config, &mut self.horizontal, now_ms, frame_ms),
+        };
+        // Time spent idle must not count towards the next animation.
+        self.last_frame_ms = self.active().then_some(now_ms);
+        frame
     }
 
     pub fn active(&self) -> bool {
-        self.vertical.pending != 0.0 || self.horizontal.pending != 0.0
+        self.vertical.moving() || self.horizontal.moving()
+    }
+}
+
+impl AxisState {
+    fn moving(&self) -> bool {
+        self.pending != 0.0 && !self.resting
+    }
+
+    /// Time per whole detent. Full detents are measured one by one; fractions
+    /// are first collected, because their individual timing is too noisy.
+    fn detent_interval(&mut self, ticks: f64, dt_ms: f64, cfg: &AxisConfig) -> Option<f64> {
+        if dt_ms >= cfg.acceleration_window_ms {
+            self.speed = SpeedSample::default();
+            return Some(self.analyzer.observe(dt_ms, cfg));
+        }
+        self.speed.ticks += ticks.abs();
+        self.speed.elapsed_ms += dt_ms;
+        if self.speed.ticks >= SPEED_SAMPLE_TICKS {
+            let interval = self.speed.elapsed_ms / self.speed.ticks.min(1.0);
+            self.speed = SpeedSample {
+                interval_ms: Some(self.analyzer.observe(interval, cfg)),
+                ..SpeedSample::default()
+            };
+        }
+        self.speed.interval_ms
     }
 }
 
@@ -235,11 +293,17 @@ fn cubic(t: f64, p1: f64, p2: f64) -> f64 {
     3.0 * one_minus * one_minus * t * p1 + 3.0 * one_minus * t * t * p2 + t * t * t
 }
 
-fn advance(cfg: &Config, state: &mut AxisState, now_ms: f64) -> i32 {
-    if state.pending == 0.0 {
+fn advance(cfg: &Config, state: &mut AxisState, now_ms: f64, frame_ms: f64) -> i32 {
+    if !state.moving() {
         return 0;
     }
     if state.pending.abs() <= cfg.stop_epsilon {
+        if state.partial_input {
+            // One step of a high-resolution wheel can be this small. Dropping
+            // it would make slow scrolling do nothing at all.
+            state.resting = true;
+            return 0;
+        }
         // Below the visible motion threshold, dissipate the remaining energy.
         // Flushing it into one frame causes a final kick; conserving it over
         // several frames causes sparse one-pixel dribble.
@@ -250,7 +314,8 @@ fn advance(cfg: &Config, state: &mut AxisState, now_ms: f64) -> i32 {
     let quiet_ms = now_ms - state.last_input_ms.unwrap_or(now_ms);
     let ramp = (quiet_ms / cfg.tail_ramp_ms).clamp(0.0, 1.0);
     let smoothing = cfg.smoothing + (cfg.tail_smoothing - cfg.smoothing) * ramp;
-    let delta = state.pending * smoothing;
+    let frames = frame_ms * REFERENCE_HZ / 1000.0;
+    let delta = state.pending * (1.0 - (1.0 - smoothing.clamp(0.0, 1.0)).powf(frames));
     state.pending -= delta;
     state.fractional += delta;
     let whole = state.fractional.trunc() as i32;
@@ -333,15 +398,15 @@ mod tests {
     #[test]
     fn direction_change_discards_old_tail() {
         let mut e = ScrollEngine::new(Config::default());
-        e.input(Axis::Vertical, 1, 0.0);
-        e.input(Axis::Vertical, -1, 10.0);
+        e.input(Axis::Vertical, 1.0, 0.0);
+        e.input(Axis::Vertical, -1.0, 10.0);
         assert!(e.frame(11.0).vertical <= 0);
     }
 
     #[test]
     fn output_is_monotonic_and_dissipates_only_the_invisible_tail() {
         let mut e = ScrollEngine::new(Config::default());
-        e.input(Axis::Vertical, 1, 0.0);
+        e.input(Axis::Vertical, 1.0, 0.0);
         let mut total = 0;
         for i in 1..2000 {
             let x = e.frame(i as f64 * 8.33).vertical;
@@ -366,8 +431,101 @@ mod tests {
             last_input_ms: Some(0.0),
             ..AxisState::default()
         };
-        assert_eq!(advance(&config, &mut state, 1000.0), 0);
+        assert_eq!(advance(&config, &mut state, 1000.0, 1000.0 / 120.0), 0);
         assert_eq!(state.pending, 0.0);
         assert_eq!(state.fractional, 0.0);
+    }
+
+    /// Remaining distance after `duration_ms`, for one detent at `target_hz`.
+    fn travelled(target_hz: u32, duration_ms: f64) -> i32 {
+        let mut e = ScrollEngine::new(Config {
+            target_hz,
+            ..Config::default()
+        });
+        e.input(Axis::Vertical, 4.0, 0.0);
+        let step = 1000.0 / target_hz as f64;
+        (1..=(duration_ms / step).round() as i32)
+            .map(|i| e.frame(i as f64 * step).vertical)
+            .sum()
+    }
+
+    #[test]
+    fn animation_speed_does_not_depend_on_the_frame_rate() {
+        for duration in [50.0, 100.0, 200.0, 400.0] {
+            let reference = travelled(120, duration);
+            for hz in [60, 240, 500] {
+                let distance = travelled(hz, duration);
+                assert!(
+                    (distance - reference).abs() <= 3,
+                    "{hz} Hz moved {distance}, 120 Hz moved {reference} in {duration} ms"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idle_time_does_not_make_the_next_scroll_jump() {
+        let mut e = ScrollEngine::new(Config::default());
+        e.input(Axis::Vertical, 1.0, 0.0);
+        let first = e.frame(1.0).vertical;
+        for i in 1..200 {
+            e.frame(1.0 + i as f64 * 8.333);
+        }
+        assert!(!e.active());
+        e.input(Axis::Vertical, 1.0, 60_000.0);
+        assert_eq!(e.frame(60_001.0).vertical, first);
+    }
+
+    fn precise() -> Config {
+        toml::from_str(include_str!("../../../config/default.toml")).unwrap()
+    }
+
+    /// Total distance of `detents` split into `parts` events each.
+    fn distance(detents: usize, parts: usize, detent_ms: f64) -> i32 {
+        let mut e = ScrollEngine::new(precise());
+        let part_ms = detent_ms / parts as f64;
+        let mut total = 0;
+        let mut now = 0.0;
+        for _ in 0..detents * parts {
+            e.input(Axis::Vertical, 1.0 / parts as f64, now);
+            let next = now + part_ms;
+            while now + 1.0 <= next {
+                now += 1.0;
+                total += e.frame(now).vertical;
+            }
+            now = next;
+        }
+        for i in 1..1000 {
+            total += e.frame(now + i as f64).vertical;
+        }
+        total
+    }
+
+    #[test]
+    fn slow_high_resolution_steps_are_not_swallowed() {
+        // Each step is far below stop_epsilon and they arrive 250 ms apart.
+        let total = distance(4, 8, 2000.0);
+        assert!((36..=40).contains(&total), "moved {total}");
+    }
+
+    #[test]
+    fn high_resolution_wheels_accelerate_like_detents() {
+        for detent_ms in [120.0, 60.0, 30.0] {
+            let coarse = distance(40, 1, detent_ms) as f64;
+            let fine = distance(40, 8, detent_ms) as f64;
+            assert!(
+                (fine / coarse - 1.0).abs() < 0.1,
+                "{detent_ms} ms: fine {fine}, coarse {coarse}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resting_remainder_needs_no_frames() {
+        let mut e = ScrollEngine::new(precise());
+        e.input(Axis::Vertical, 0.125, 0.0);
+        assert!(e.active());
+        assert_eq!(e.frame(8.0).vertical, 0);
+        assert!(!e.active());
     }
 }

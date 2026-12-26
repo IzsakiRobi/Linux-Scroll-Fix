@@ -282,6 +282,7 @@ dependencies = [
  "anyhow",
  "clap",
  "evdev",
+ "libc",
  "linux-scroll-fix-core",
  "notify",
  "tracing",
