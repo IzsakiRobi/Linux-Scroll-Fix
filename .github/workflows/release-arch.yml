@@ -1,0 +1,84 @@
+name: Arch packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/release-arch.yml
+      - packaging/arch/**
+
+permissions:
+  contents: write
+
+env:
+  PACKAGES: git gtk4 libadwaita meson polkit rust vala
+
+jobs:
+  arch:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Arch Linux
+        if: matrix.arch == 'x86_64'
+        run: |
+          docker pull archlinux:base-devel
+          docker tag archlinux:base-devel arch-build
+
+      # Arch Linux has no aarch64 image. Use the signed Arch Linux ARM system.
+      - name: Prepare Arch Linux ARM
+        if: matrix.arch == 'aarch64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          tarball=ArchLinuxARM-aarch64-latest.tar.gz
+          curl -fsSL --retry 3 -O "http://os.archlinuxarm.org/os/${tarball}"
+          curl -fsSL --retry 3 -O "http://os.archlinuxarm.org/os/${tarball}.sig"
+          key=68B3537F39A313B3E574D06777193F152BDBE6A6
+          gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "${key}"
+          gpg --batch --status-fd 1 --verify "${tarball}.sig" "${tarball}" |
+            grep -E "^\[GNUPG:\] VALIDSIG .*${key}"
+          docker import "${tarball}" arch-build
+
+      - name: Build and test package
+        run: |
+          docker run --rm -e PACKAGES -v "${PWD}:/src" -w /src arch-build bash -euc '
+            if [ "$(uname -m)" = aarch64 ]; then
+              pacman-key --init
+              pacman-key --populate archlinuxarm
+            fi
+            pacman -Syu --noconfirm --needed --disable-sandbox base-devel ${PACKAGES}
+            ./packaging/arch/build.sh
+          '
+
+      - name: Preserve build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-scroll-fix-${{ matrix.arch }}-arch
+          path: linux-scroll-fix-*-${{ matrix.arch }}.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Attach package to matching release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          gh release upload "v${version}" \
+            "linux-scroll-fix-${version}-1-${{ matrix.arch }}.pkg.tar.zst" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
